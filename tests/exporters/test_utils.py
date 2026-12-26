@@ -35,7 +35,9 @@ Everything below targets one of those gaps.
 """
 
 import json
+import sys
 import tempfile
+import types
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -431,6 +433,19 @@ class ExecutorchBernoulliPatchTest(unittest.TestCase):
             program = torch.export.export(_Module(), (torch.rand(2, 3),))
         return {node.target for node in program.graph.nodes if node.op == "call_function"}
 
+    def test_executorch_decomposes_bernoulli_p_helper(self):
+        available = "transformers.exporters.exporter_executorch.is_executorch_available"
+        stub = types.ModuleType("executorch.exir.tracer")
+        with mock.patch(available, return_value=True), mock.patch.dict(sys.modules, {stub.__name__: stub}):
+            from transformers.exporters.exporter_executorch import _executorch_decomposes_bernoulli_p
+
+            stub._default_decomposition_table = lambda: {torch.ops.aten.bernoulli.p: object()}
+            self.assertTrue(_executorch_decomposes_bernoulli_p())
+            stub._default_decomposition_table = dict
+            self.assertFalse(_executorch_decomposes_bernoulli_p())
+            del stub._default_decomposition_table
+            self.assertFalse(_executorch_decomposes_bernoulli_p())
+
     def test_keeps_bernoulli_p_when_executorch_decomposes_it(self):
         for name, forward in (
             ("torch.bernoulli", lambda x: torch.bernoulli(x, p=0.5)),
@@ -452,8 +467,16 @@ class ExecutorchBernoulliPatchTest(unittest.TestCase):
             torch.bernoulli(x, out=out)
             return out
 
-        for name, forward in (("elementwise", lambda x: torch.bernoulli(x)), ("out", _with_out)):
+        generator = torch.Generator()
+
+        for name, forward in (
+            ("elementwise", lambda x: torch.bernoulli(x)),
+            ("out", _with_out),
+            ("generator", lambda x: torch.bernoulli(x, 0.5, generator=generator)),
+            ("tensor p", lambda x: torch.bernoulli(x, torch.full_like(x, 0.5))),
+        ):
             with self.subTest(name):
                 targets = self._exported_targets(forward, supports_bernoulli_p=True)
                 self.assertNotIn(torch.ops.aten.bernoulli.default, targets)
+                self.assertNotIn(torch.ops.aten.bernoulli.p, targets)
                 self.assertIn(torch.ops.aten.rand_like.default, targets)
