@@ -90,6 +90,7 @@ if is_executorch_available():
     from executorch.exir.program import EdgeProgramManager, ExecutorchProgramManager, to_edge_transform_and_lower
     from executorch.exir.sym_util import eval_expr
     from executorch.exir.tensor import determine_tensor_dynanism
+    from executorch.exir.tracer import _default_decomposition_table
     from executorch.runtime import Runtime
 
     # The ExecuTorch CUDA backend pulls in `triton`, which CPU-only torch builds don't ship. Guard the
@@ -512,8 +513,13 @@ def _patch_cummin(_original):
     return patch
 
 
+def _executorch_decomposes_bernoulli_p() -> bool:
+    """Return True when the installed ExecuTorch natively decomposes ``aten.bernoulli.p`` (>= 1.7)."""
+    return is_executorch_available() and torch.ops.aten.bernoulli.p in _default_decomposition_table()
+
+
 @register_patch("executorch", "torch.bernoulli", "torch.Tensor.bernoulli")
-def _patch_bernoulli(_original):
+def _patch_bernoulli(original):
     """Rewrite ``bernoulli`` as ``rand_like`` + comparison (no portable ``bernoulli`` out-variant).
 
     ExecuTorch ships no out-variant kernel for ``aten::bernoulli`` (SpeechT5's speech-decoder prenet
@@ -522,6 +528,11 @@ def _patch_bernoulli(_original):
     ``(rand_like(input) < probs)`` is a faithful Bernoulli sample — the real randomness is preserved.
     ``generator`` is ignored (``rand_like`` seeds from the default generator; export doesn't carry a
     per-call generator anyway).
+
+    ExecuTorch >= 1.7 (``pytorch/executorch#26103``) natively decomposes ``aten.bernoulli.p`` (scalar ``p``, no
+    ``generator``, no ``out``) in ``_default_decomposition_table()``, so that case is left to ExecuTorch when
+    supported. The ``rand_like < probs`` rewrite is kept for ExecuTorch < 1.7, elementwise ``bernoulli(input)``,
+    tensor ``p``, or an explicit ``generator``/``out``.
     """
 
     def patch(input, *args, p=None, generator=None, out=None):
@@ -529,6 +540,14 @@ def _patch_bernoulli(_original):
         # bernoulli(input, p=...) (scalar probability, shape from input).
         if p is None and len(args) == 1:
             p = args[0]
+        if (
+            isinstance(p, (int, float))
+            and not isinstance(p, bool)
+            and generator is None
+            and out is None
+            and _executorch_decomposes_bernoulli_p()
+        ):
+            return original(input, p=p)
         probs = input if p is None else p
         result = (torch.rand_like(input) < probs).to(input.dtype)
         return out.copy_(result) if out is not None else result

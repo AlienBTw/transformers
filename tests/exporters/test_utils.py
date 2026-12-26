@@ -29,6 +29,7 @@ DON'T touch:
   forward — real generators call ``forward`` many times, so the guard is dead code without a
   targeted test.
 - **`register_patch`** unresolvable-path fallback — real registrations point at real paths.
+- The ExecuTorch **``bernoulli`` patch** branches — CI only runs one of them for the installed ExecuTorch version.
 
 Everything below targets one of those gaps.
 """
@@ -56,6 +57,7 @@ if is_torch_available():
     from torch import nn
 
     from transformers.exporters.utils import (
+        apply_patches,
         cast_leaf_tensors,
         decompose_prefill_decode,
         duplicate_leaf_tensors,
@@ -409,3 +411,49 @@ class DecomposePrefillDecodeGuardTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "captured 1"):
             decompose_prefill_decode(_FakeGenerator(), {"input_ids": torch.zeros(1, 1, dtype=torch.long)})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ExecuTorch ``bernoulli`` patch (which branch runs depends on the installed ExecuTorch)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@require_torch
+class ExecutorchBernoulliPatchTest(unittest.TestCase):
+    def _exported_targets(self, forward, supports_bernoulli_p):
+        class _Module(nn.Module):
+            def forward(self, x):
+                return forward(x)
+
+        helper = "transformers.exporters.exporter_executorch._executorch_decomposes_bernoulli_p"
+        # `mock.patch` comes first: it imports the module, which registers the "executorch" patches
+        with mock.patch(helper, return_value=supports_bernoulli_p), apply_patches("executorch"):
+            program = torch.export.export(_Module(), (torch.rand(2, 3),))
+        return {node.target for node in program.graph.nodes if node.op == "call_function"}
+
+    def test_keeps_bernoulli_p_when_executorch_decomposes_it(self):
+        for name, forward in (
+            ("torch.bernoulli", lambda x: torch.bernoulli(x, p=0.5)),
+            ("Tensor.bernoulli", lambda x: x.bernoulli(0.5)),
+        ):
+            with self.subTest(name):
+                targets = self._exported_targets(forward, supports_bernoulli_p=True)
+                self.assertIn(torch.ops.aten.bernoulli.p, targets)
+                self.assertNotIn(torch.ops.aten.rand_like.default, targets)
+
+    def test_rewrites_bernoulli_p_when_executorch_lacks_it(self):
+        targets = self._exported_targets(lambda x: torch.bernoulli(x, p=0.5), supports_bernoulli_p=False)
+        self.assertNotIn(torch.ops.aten.bernoulli.p, targets)
+        self.assertIn(torch.ops.aten.rand_like.default, targets)
+
+    def test_rewrites_unsupported_overloads(self):
+        def _with_out(x):
+            out = torch.empty_like(x)
+            torch.bernoulli(x, out=out)
+            return out
+
+        for name, forward in (("elementwise", lambda x: torch.bernoulli(x)), ("out", _with_out)):
+            with self.subTest(name):
+                targets = self._exported_targets(forward, supports_bernoulli_p=True)
+                self.assertNotIn(torch.ops.aten.bernoulli.default, targets)
+                self.assertIn(torch.ops.aten.rand_like.default, targets)
